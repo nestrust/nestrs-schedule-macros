@@ -18,15 +18,36 @@ pub fn Schedule(_args: TokenStream, input: TokenStream) -> TokenStream {
         quote!(::schedule::decorators::ScheduleMetadata),
         |attr, _method_name| match attr_name(attr)?.as_str() {
             "Cron" => {
-                let cron = first_string(attr)?;
-                Some(quote!(::schedule::Cron(#cron, None)))
+                let args = attr_args(attr);
+                let cron = args.first().and_then(lit_string)?;
+                let options = match args.get(1) {
+                    Some(options) => quote!(Some(#options)),
+                    None => quote!(None),
+                };
+                Some(quote!(::schedule::Cron(#cron, #options)))
             }
             "Interval" => {
-                let timeout = first_int(attr)?;
+                let args = attr_args(attr);
+                if let [name, timeout] = args.as_slice() {
+                    let name = lit_string(name)?;
+                    let timeout = lit_int(timeout)?;
+                    return Some(
+                        quote!(::schedule::decorators::IntervalNamed(Some(#name.into()), #timeout)),
+                    );
+                }
+                let timeout = args.first().and_then(lit_int)?;
                 Some(quote!(::schedule::Interval(#timeout)))
             }
             "Timeout" => {
-                let timeout = first_int(attr)?;
+                let args = attr_args(attr);
+                if let [name, timeout] = args.as_slice() {
+                    let name = lit_string(name)?;
+                    let timeout = lit_int(timeout)?;
+                    return Some(
+                        quote!(::schedule::decorators::TimeoutNamed(Some(#name.into()), #timeout)),
+                    );
+                }
+                let timeout = args.first().and_then(lit_int)?;
                 Some(quote!(::schedule::Timeout(#timeout)))
             }
             _ => None,
@@ -55,11 +76,13 @@ where
     };
     let generated_fn = syn::Ident::new(fn_name, proc_macro2::Span::call_site());
     let mut entries = Vec::new();
+    let mut bindings = Vec::new();
     for impl_item in item.items.iter_mut() {
         let ImplItem::Fn(method) = impl_item else {
             continue;
         };
         let method_name = method.sig.ident.to_string();
+        let method_ident = &method.sig.ident;
         let mut retained = Vec::new();
         for attr in method.attrs.drain(..) {
             if attr_name(&attr)
@@ -68,6 +91,34 @@ where
             {
                 if let Some(expr) = build_expr(&attr, &method_name) {
                     entries.push(quote!((#method_name, #expr)));
+                    let has_receiver = method.sig.receiver().is_some();
+                    if method.sig.inputs.len() == usize::from(has_receiver)
+                        && method
+                            .sig
+                            .receiver()
+                            .is_none_or(|r| r.reference.is_some() && r.mutability.is_none())
+                    {
+                        let call = if has_receiver {
+                            quote!(owner.#method_ident())
+                        } else {
+                            quote!(#owner_ty::#method_ident())
+                        };
+                        let await_call = method.sig.asyncness.is_some().then(|| quote!(.await));
+                        bindings.push(quote! {
+                            scheduler.register_discovered(
+                                &format!("{}::{}::{}#{index}", module_path!(), stringify!(#owner_ty), #method_name),
+                                #expr,
+                                options,
+                                {
+                                    let owner = owner.clone();
+                                    move || {
+                                        let owner = owner.clone();
+                                        async move { let _ = (&owner, #call #await_call); }
+                                    }
+                                },
+                            )?;
+                        });
+                    }
                 }
             } else {
                 retained.push(attr);
@@ -76,8 +127,24 @@ where
         method.attrs = retained;
     }
 
+    let registration = (!bindings.is_empty() && item.generics.params.is_empty()).then(|| {
+        quote! {
+            ::schedule::inventory::submit! {
+                ::schedule::scheduler::ScheduleRegistration {
+                    owner: || ::std::any::TypeId::of::<#owner_ty>(),
+                    bind: |instance, scheduler, options, index| {
+                        if let Ok(owner) = instance.downcast::<#owner_ty>() {
+                            #(#bindings)*
+                        }
+                        Ok(())
+                    },
+                }
+            }
+        }
+    });
     quote! {
         #item
+        #registration
 
         impl #owner_ty {
             pub fn #generated_fn() -> Vec<(&'static str, #metadata_ty)> {
@@ -93,14 +160,6 @@ fn attr_name(attr: &Attribute) -> Option<String> {
         .segments
         .last()
         .map(|segment| segment.ident.to_string())
-}
-
-fn first_string(attr: &Attribute) -> Option<String> {
-    attr_args(attr).first().and_then(lit_string)
-}
-
-fn first_int(attr: &Attribute) -> Option<u64> {
-    attr_args(attr).first().and_then(lit_int)
 }
 
 fn attr_args(attr: &Attribute) -> Vec<Expr> {
