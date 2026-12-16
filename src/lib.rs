@@ -16,43 +16,59 @@ pub fn Schedule(_args: TokenStream, input: TokenStream) -> TokenStream {
         &["Cron", "Interval", "Timeout"],
         "schedule_metadata",
         quote!(::schedule::decorators::ScheduleMetadata),
-        |attr, _method_name| match attr_name(attr)?.as_str() {
-            "Cron" => {
-                let args = attr_args(attr);
-                let cron = args.first().and_then(lit_string)?;
-                let options = match args.get(1) {
-                    Some(options) => quote!(Some(#options)),
-                    None => quote!(None),
-                };
-                Some(quote!(::schedule::Cron(#cron, #options)))
+        |attr, _method_name| {
+            if attr_name(attr).as_deref() == Some("Cron") {
+                return cron_metadata_expr(attr).map(Some);
             }
-            "Interval" => {
-                let args = attr_args(attr);
-                if let [name, timeout] = args.as_slice() {
-                    let name = lit_string(name)?;
-                    let timeout = lit_int(timeout)?;
-                    return Some(
-                        quote!(::schedule::decorators::IntervalNamed(Some(#name.into()), #timeout)),
-                    );
-                }
-                let timeout = args.first().and_then(lit_int)?;
-                Some(quote!(::schedule::Interval(#timeout)))
-            }
-            "Timeout" => {
-                let args = attr_args(attr);
-                if let [name, timeout] = args.as_slice() {
-                    let name = lit_string(name)?;
-                    let timeout = lit_int(timeout)?;
-                    return Some(
-                        quote!(::schedule::decorators::TimeoutNamed(Some(#name.into()), #timeout)),
-                    );
-                }
-                let timeout = args.first().and_then(lit_int)?;
-                Some(quote!(::schedule::Timeout(#timeout)))
-            }
-            _ => None,
+            Ok(legacy_schedule_expr(attr))
         },
     )
+}
+
+fn cron_metadata_expr(attr: &Attribute) -> syn::Result<TokenStream2> {
+    let list = attr.meta.require_list()?;
+    let args = Punctuated::<Expr, Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())?
+        .into_iter()
+        .collect::<Vec<_>>();
+    match args.as_slice() {
+        [expression] => Ok(quote!(::schedule::Cron(#expression, None))),
+        [expression, options] => Ok(quote!(::schedule::Cron(#expression, Some(#options)))),
+        _ => Err(syn::Error::new_spanned(
+            attr,
+            "Cron expects a cron expression and optional CronOptions",
+        )),
+    }
+}
+
+fn legacy_schedule_expr(attr: &Attribute) -> Option<TokenStream2> {
+    match attr_name(attr)?.as_str() {
+        "Interval" => {
+            let args = attr_args(attr);
+            if let [name, timeout] = args.as_slice() {
+                let name = lit_string(name)?;
+                let timeout = lit_int(timeout)?;
+                return Some(
+                    quote!(::schedule::decorators::IntervalNamed(Some(#name.into()), #timeout)),
+                );
+            }
+            let timeout = args.first().and_then(lit_int)?;
+            Some(quote!(::schedule::Interval(#timeout)))
+        }
+        "Timeout" => {
+            let args = attr_args(attr);
+            if let [name, timeout] = args.as_slice() {
+                let name = lit_string(name)?;
+                let timeout = lit_int(timeout)?;
+                return Some(
+                    quote!(::schedule::decorators::TimeoutNamed(Some(#name.into()), #timeout)),
+                );
+            }
+            let timeout = args.first().and_then(lit_int)?;
+            Some(quote!(::schedule::Timeout(#timeout)))
+        }
+        _ => None,
+    }
 }
 
 fn collect_method_decorators<F>(
@@ -63,7 +79,7 @@ fn collect_method_decorators<F>(
     mut build_expr: F,
 ) -> TokenStream
 where
-    F: FnMut(&Attribute, &str) -> Option<TokenStream2>,
+    F: FnMut(&Attribute, &str) -> syn::Result<Option<TokenStream2>>,
 {
     let mut item = parse_macro_input!(input as ItemImpl);
     let owner_ty = match item.self_ty.as_ref() {
@@ -89,7 +105,11 @@ where
                 .as_deref()
                 .is_some_and(|attr_name| names.iter().any(|name| attr_name == *name))
             {
-                if let Some(expr) = build_expr(&attr, &method_name) {
+                let expr = match build_expr(&attr, &method_name) {
+                    Ok(expr) => expr,
+                    Err(err) => return err.to_compile_error().into(),
+                };
+                if let Some(expr) = expr {
                     entries.push(quote!((#method_name, #expr)));
                     let has_receiver = method.sig.receiver().is_some();
                     if method.sig.inputs.len() == usize::from(has_receiver)
@@ -189,5 +209,38 @@ fn lit_int(expr: &Expr) -> Option<u64> {
             ..
         }) => value.base10_parse().ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn cron_accepts_enum_and_runtime_expressions() {
+        let attr: Attribute =
+            parse_quote!(#[Cron(CronExpression::EVERY_SECOND, CronOptions::default())]);
+        let expr = cron_metadata_expr(&attr).unwrap().to_string();
+        assert!(expr.contains("EVERY_SECOND"));
+        assert!(expr.contains("Some"));
+        let attr: Attribute = parse_quote!(#[Cron("0 0 1 * * *")]);
+        assert!(
+            cron_metadata_expr(&attr)
+                .unwrap()
+                .to_string()
+                .contains("None")
+        );
+    }
+
+    #[test]
+    fn cron_rejects_malformed_declarations_instead_of_discarding_them() {
+        for attr in [
+            parse_quote!(#[Cron]),
+            parse_quote!(#[Cron()]),
+            parse_quote!(#[Cron("0 0 * * *", CronOptions::default(), true)]),
+        ] {
+            assert!(cron_metadata_expr(&attr).is_err());
+        }
     }
 }
